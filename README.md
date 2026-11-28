@@ -67,7 +67,7 @@ npm run e2e
 
 ## デプロイ
 
-- ページ: `main` に push すると GitHub Pages（Deploy from a branch、ルート）が1〜2分で更新されます。
+- ページ: `main` に push すると GitHub Pages（Deploy from a branch、ルート）が1〜2分で更新されます。`app.js` などを変えたら、`index.html` の `?v=` の数字を1つ上げてください（ブラウザに古いファイルが残らないようにするため）。
 - 保存先: `apps-script/` で `clasp push` → `clasp deploy -i <デプロイID>` を実行します。デプロイIDを変えないと URL も変わりません。URL は `app.js` の `API_URL` にあります。
 
 ## 注意事項
