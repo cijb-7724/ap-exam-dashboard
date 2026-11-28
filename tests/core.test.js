@@ -3,7 +3,6 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const C = require('../core.js');
-const G = require('../github.js');
 
 const MD = fs.readFileSync(path.join(__dirname, '..', '応用情報_科目B_採点記録.md'), 'utf8');
 const CFG = C.normConfig(JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config.json'), 'utf8')));
@@ -74,8 +73,4 @@ test('追加・削除しても表の前後の文章は残る', () => {
   const q = C.parseMarkdown(out);
   q.records.pop();
   assert.strictEqual(C.buildMarkdown(q), withNote);
-});
-
-test('日本語を含む内容の base64 変換', () => {
-  assert.strictEqual(G.b64decode(G.b64encode(MD)), MD);
 });

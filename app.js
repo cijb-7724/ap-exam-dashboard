@@ -1,16 +1,17 @@
-/* 画面の組み立てと操作。データは GitHub 上の Markdown と config.json から読み、保存も GitHub API で行う */
+/* 画面の組み立てと操作。記録（Markdown全文）と設定は Apps Script のウェブアプリに保存する。認証はしない。
+   保存先がまだ空のときは、リポジトリにある Markdown と config.json を初期データとして使う */
 (function () {
 'use strict';
 
-var C = window.APCore, G = window.APGitHub;
+var C = window.APCore;
+var API_URL = 'https://script.google.com/macros/s/AKfycbxgwOgyc2xBTlM_jVa9CnnwHEVZt5kzHBibsJJKuny4zNdPTSnxWm9b5VR1GNOWe27qqQ/exec';
 var FULL = C.FULL, FIELDS = C.FIELDS, rateOf = C.rateOf, examLabel = C.examLabel, examShort = C.examShort;
 var fieldById = C.fieldById, validateRecord = C.validateRecord, parseMarkdown = C.parseMarkdown, buildMarkdown = C.buildMarkdown;
 
-var REPO = { owner: 'cijb-7724', name: 'ap-exam-dashboard', branch: 'main' };
+var REPO = { owner: 'cijb-7724', name: 'ap-exam-dashboard' };
 var MD_PATH = '応用情報_科目B_採点記録.md';
 var CFG_PATH = 'config.json';
-var DRAFT_KEY = 'apkb-draft-v2';
-var TOKEN_KEY = 'apkb-token';
+var DRAFT_KEY = 'apkb-draft-v3';
 
 /* ---- 小さな道具 ---- */
 function $(s, r) { return (r || document).querySelector(s); }
@@ -31,11 +32,10 @@ function sameConfig(a, b) { return a.ref === b.ref && FIELDS.every(function (f) 
 function copyConfig(c) { return { targets: Object.assign({}, c.targets), ref: c.ref }; }
 
 /* ---- 状態 ---- */
-var base = null;          // GitHubから読んだ最新 {md, mdSha, cfgText, cfgSha, config, source, at}
+var base = null;          // 保存先から読んだ最新 {md, cfgText, config, version, source, at}
 var draft = null;         // 編集中 {markdown, config}
 var doc = null;           // draft.markdown を解析した結果
 var view = null;          // 表示の設定（閲覧者ごと、保存しない）
-var token = null, loginName = '';
 var saving = false, editIdx = -1, delIdx = -1, mdBroken = false, discardAsk = false;
 var curView = location.hash === '#admin' ? 'admin' : 'dash';
 
@@ -43,15 +43,24 @@ var curView = location.hash === '#admin' ? 'admin' : 'dash';
 function fetchText(url) {
   return fetch(url, { cache: 'no-store' }).then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); });
 }
-function loadAll(withToken) {
-  var tk = withToken ? token : null;
-  return Promise.all([G.getFile(REPO, MD_PATH, tk), G.getFile(REPO, CFG_PATH, tk)])
-    .then(function (r) { return { md: r[0].text, mdSha: r[0].sha, cfgText: r[1].text, cfgSha: r[1].sha, source: 'api' }; })
-    .catch(function (err) {
-      /* APIが使えないとき（回数制限など）は、Pagesに公開中のファイルを読む。数分遅れることがある */
-      var t = '?t=' + Date.now();
-      return Promise.all([fetchText('./' + encodeURIComponent(MD_PATH) + t), fetchText('./' + CFG_PATH + t)])
-        .then(function (r) { return { md: r[0], mdSha: null, cfgText: r[1], cfgSha: null, source: 'pages', apiError: err }; });
+function apiGet() {
+  return fetch(API_URL + '?t=' + Date.now(), { cache: 'no-store' })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (d) { if (!d || !d.ok || !d.state) throw new Error('bad response'); return d.state; });
+}
+function repoFiles() {
+  var t = '?t=' + Date.now();
+  return Promise.all([fetchText('./' + encodeURIComponent(MD_PATH) + t), fetchText('./' + CFG_PATH + t)]);
+}
+function loadAll() {
+  return apiGet()
+    .then(function (s) {
+      if (s.version > 0 && s.markdown) return { md: s.markdown, cfgText: s.config, version: s.version, source: 'api', updatedAt: s.updatedAt };
+      /* まだ一度も保存していない：リポジトリの初期データを表示し、最初の保存で保存先に書く */
+      return repoFiles().then(function (r) { return { md: r[0], cfgText: r[1], version: s.version, source: 'seed' }; });
+    }, function () {
+      /* 保存先に届かないときは、リポジトリの初期データを読み取り専用で表示する */
+      return repoFiles().then(function (r) { return { md: r[0], cfgText: r[1], version: null, source: 'offline' }; });
     })
     .then(function (b) {
       var cfg; try { cfg = C.normConfig(JSON.parse(b.cfgText)); } catch (e) { cfg = C.normConfig(null); }
@@ -65,7 +74,7 @@ function buildShell() {
   $('#app').innerHTML =
     '<header class="top"><div class="wrap">' +
       '<div class="brand"><h1>応用情報 科目B 成績</h1><p id="meta"></p></div>' +
-      '<nav class="tabs" aria-label="ページ"><a href="#" id="tab-dash">成績</a><a href="#admin" id="tab-admin" hidden>記録の管理</a></nav>' +
+      '<nav class="tabs" aria-label="ページ"><a href="#" id="tab-dash">成績</a><a href="#admin" id="tab-admin">記録の管理</a></nav>' +
     '</div></header>' +
     '<main class="wrap">' +
       '<div class="banner" id="restore" hidden><p>保存していない下書きが残っています。</p><button type="button" class="btn small" id="restore-yes">下書きを戻す</button><button type="button" class="btn small" id="restore-no">捨てる</button></div>' +
@@ -77,7 +86,7 @@ function buildShell() {
         '<div class="cards" id="cards"></div>' +
       '</section>' +
       '<section class="view" id="view-admin" hidden></section>' +
-      '<footer class="foot"><span id="src"></span><a href="https://github.com/' + REPO.owner + '/' + REPO.name + '" rel="noopener">GitHubのリポジトリ</a><a href="#admin" id="admin-link">管理者用</a></footer>' +
+      '<footer class="foot"><span id="src"></span><a href="https://github.com/' + REPO.owner + '/' + REPO.name + '" rel="noopener">GitHubのリポジトリ</a><a href="#admin" id="admin-link">記録を編集する</a></footer>' +
     '</main>' +
     '<div class="savebar" id="savebar" hidden><div class="wrap"><p class="st" id="save-st"></p><span id="discard-box"></span><button type="button" class="btn primary" id="save-btn">保存する</button></div></div>';
 
@@ -90,7 +99,7 @@ function buildShell() {
   $('#conflict-load').addEventListener('click', reloadLatest);
   $('#restore-no').addEventListener('click', function () { $('#restore').hidden = true; sDel('sessionStorage', DRAFT_KEY); });
   $('#restore-yes').addEventListener('click', restoreDraft);
-  window.addEventListener('beforeunload', function (e) { if (token && isDirty() && !saving) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('beforeunload', function (e) { if (isDirty() && !saving) { e.preventDefault(); e.returnValue = ''; } });
 }
 function go(v) {
   curView = v;
@@ -102,7 +111,6 @@ function route() {
   $('#view-dash').hidden = admin; $('#view-admin').hidden = !admin;
   $('#tab-dash').setAttribute('aria-current', admin ? 'false' : 'page');
   $('#tab-admin').setAttribute('aria-current', admin ? 'page' : 'false');
-  $('#tab-admin').hidden = !token && !admin;
   updateSavebar();
 }
 
@@ -134,9 +142,9 @@ function buildSettings() {
         '<label class="inl">N = <input type="number" id="s-n" min="1" max="50" step="1" inputmode="numeric">回（直近の推定にも使う）</label>' +
       '</fieldset>' +
     '</div>' +
-    '<div class="set-foot"><p class="note" id="set-note">ここで変えた値はこの画面にだけ反映され、保存はされません。</p>' +
+    '<div class="set-foot"><p class="note" id="set-note">ここで変えた値はこの画面にだけ反映されます。「この目標と基準を保存」を押すと、全員が開いたときの初期値になります。</p>' +
       '<button type="button" class="btn" id="s-reset">保存済みの値に戻す</button>' +
-      '<button type="button" class="btn primary" id="s-save" hidden>この目標と基準を保存</button></div>';
+      '<button type="button" class="btn primary" id="s-save">この目標と基準を保存</button></div>';
   syncSettingsInputs();
   $('#set-body').addEventListener('input', onSettings);
   $('#set-body').addEventListener('change', onSettings);
@@ -198,7 +206,7 @@ function renderDash() {
   var S = C.summarize(recs, { targets: view.targets, from: view.from, to: view.to, scope: view.scope, n: view.n });
   var last = recs.reduce(function (m, r) { return r.date > m ? r.date : m; }, '');
   $('#meta').textContent = '全' + recs.length + '回' + (last ? ' · 最終演習 ' + last.replace(/-/g, '/') : '') + ' · 各問20点満点';
-  $('#src').textContent = base.source === 'api' ? 'GitHub上の最新の記録を表示中（' + base.at + ' 読み込み）' : 'GitHub APIが使えないため、公開中の版を表示しています（数分遅れることがあります）';
+  $('#src').textContent = base.source === 'offline' ? '保存先に接続できないため、初期データを表示しています（編集・保存はできません）' : '最新の記録を表示中（' + base.at + ' 読み込み）';
 
   var avgLabel = view.scope === 'recent' ? '直近' + view.n + '回の平均' : '平均';
   var periodNote = (view.from || view.to) ? '（期間 ' + (view.from || '最初') + ' 〜 ' + (view.to || '最新') + '）' : '';
@@ -272,20 +280,7 @@ function card(x) {
 function buildAdmin() {
   var opts = FIELDS.map(function (f) { return '<option value="' + f.id + '">' + f.q + ' ' + esc(f.name) + '</option>'; }).join('');
   $('#view-admin').innerHTML =
-    '<section class="panel" id="auth"><h2>管理者の確認</h2>' +
-      '<div id="auth-in">' +
-        '<p class="note">記録の追加・編集・保存は、このリポジトリに書き込める人だけができます。書き込み用のトークンを入力してください。トークンはこのページからGitHub（api.github.com）にだけ送られ、リポジトリや公開ファイルには残りません。</p>' +
-        '<form class="auth-row" id="auth-form" autocomplete="off" style="margin-top:10px">' +
-          '<input type="password" id="auth-token" placeholder="github_pat_…" aria-label="書き込み用トークン" autocomplete="off" spellcheck="false">' +
-          '<button type="submit" class="btn primary">確認する</button>' +
-          '<label class="inl note"><input type="checkbox" id="auth-remember">このブラウザに記憶する</label>' +
-        '</form>' +
-        '<div class="msg" id="auth-msg" role="status"></div>' +
-        '<ol class="steps"><li>GitHub の Settings → Developer settings → Fine-grained tokens → Generate new token</li><li>Repository access で <b>' + REPO.owner + '/' + REPO.name + '</b> だけを選ぶ</li><li>Permissions → Repository permissions → <b>Contents: Read and write</b> だけを付ける</li><li>表示されたトークンを上に貼る（記憶しない場合は、ページを閉じると消えます）</li></ol>' +
-      '</div>' +
-      '<div class="auth-ok" id="auth-ok" hidden><span>書き込みできます（<b id="auth-name"></b>）</span><button type="button" class="btn small" id="auth-out">ログアウト</button></div>' +
-    '</section>' +
-    '<div id="editor" class="view" hidden>' +
+    '<div id="editor" class="view">' +
     '<section class="panel"><h2 id="f-title">記録を追加</h2>' +
       '<form id="rec-form" novalidate><div class="form-grid">' +
         '<label class="fld"><span>演習日</span><input type="date" id="f-date" required></label>' +
@@ -297,7 +292,7 @@ function buildAdmin() {
         '<label class="fld"><span>得点（0〜20点）</span><input type="number" id="f-score" min="0" max="20" step="1" inputmode="numeric"></label>' +
         '<div class="fld"><span>得点率（自動計算）</span><output class="rate-out" id="f-rate">—</output></div>' +
       '</div><div class="form-actions"><button type="submit" class="btn primary" id="f-submit">表に追加</button><button type="button" class="btn" id="f-cancel" hidden>編集をやめる</button>' +
-      '<span class="note">追加・編集・削除は「保存する」を押すとGitHubに保存されます。</span></div>' +
+      '<span class="note">追加・編集・削除は、下に出る「保存する」を押すと保存されます。</span></div>' +
       '<div class="msg" id="f-msg" role="status"></div></form></section>' +
     '<section class="panel"><h2>記録の一覧（Markdownの行の順）</h2><div class="tbl-wrap"><table class="recs" id="rec-table"></table></div></section>' +
     '<section class="panel"><h2>Markdown</h2>' +
@@ -308,13 +303,6 @@ function buildAdmin() {
       '<div class="msg" id="md-msg" role="status"></div></section>' +
     '</div>';
 
-  $('#auth-form').addEventListener('submit', function (e) {
-    e.preventDefault();
-    var tk = $('#auth-token').value.trim();
-    if (!tk) { setMsg($('#auth-msg'), 'err', 'トークンを入力してください。'); return; }
-    login(tk, $('#auth-remember').checked, false);
-  });
-  $('#auth-out').addEventListener('click', logout);
   resetForm();
   $('#f-score').addEventListener('input', updateFormRate);
   $('#f-era').addEventListener('change', function () { $('#f-year').max = C.maxYear($('#f-era').value); });
@@ -327,52 +315,6 @@ function buildAdmin() {
   $('#md-dl').addEventListener('click', onDownload);
   $('#md-text').value = draft.markdown;
   renderRecTable(); renderPreview(); showMdIssues(doc);
-}
-
-/* ---- 認証（トークンはメモリに置く。記憶を選んだときだけ localStorage） ---- */
-function login(tk, remember, silent) {
-  if (!silent) setMsg($('#auth-msg'), '', '確認しています…');
-  G.getUser(tk).then(function (u) {
-    if (!u || String(u.login).toLowerCase() !== REPO.owner.toLowerCase()) {
-      var e = new Error('owner'); e.code = 'owner'; throw e;
-    }
-    token = tk; loginName = u.login;
-    if (remember) sSet('localStorage', TOKEN_KEY, tk);
-    else if (!silent) sDel('localStorage', TOKEN_KEY);
-    $('#auth-token').value = '';
-    setMsg($('#auth-msg'), '', '');
-    enableEditing();
-  }).catch(function (err) {
-    if (silent) { sDel('localStorage', TOKEN_KEY); return; }
-    var m = err.code === 'owner' ? 'このトークンはリポジトリの持ち主のものではありません。' :
-      err.code === 'auth' ? 'トークンが無効か期限切れです。発行し直して貼ってください。' :
-      err.code === 'network' ? err.message : 'トークンを確認できませんでした（' + err.message + '）。';
-    setMsg($('#auth-msg'), 'err', m);
-  });
-}
-function logout() {
-  token = null; loginName = ''; sDel('localStorage', TOKEN_KEY);
-  $('#auth-in').hidden = false; $('#auth-ok').hidden = true; $('#editor').hidden = true;
-  $('#s-save').hidden = true;
-  $('#set-note').textContent = 'ここで変えた値はこの画面にだけ反映され、保存はされません。';
-  route();
-}
-function enableEditing() {
-  $('#auth-in').hidden = true; $('#auth-ok').hidden = false; $('#auth-name').textContent = loginName;
-  $('#editor').hidden = false;
-  $('#s-save').hidden = false;
-  $('#set-note').textContent = '目標を変えるとすぐ再計算されます。「この目標と基準を保存」を押すと config.json に保存され、閲覧する人の初期値になります。';
-  /* 書き込む前提で、トークン付きでGitHub上の最新を読み直す（SHAを確実に得るため） */
-  loadAll(true).then(function (b) {
-    if (b.source !== 'api') return;
-    var dirty = isDirty();
-    var changed = b.md !== base.md || b.cfgText !== base.cfgText;
-    base = b;
-    if (!dirty && changed) { draft = { markdown: b.md, config: copyConfig(b.config) }; doc = parseMarkdown(draft.markdown); view = newView(draft.config); syncSettingsInputs(); $('#md-text').value = draft.markdown; renderRecTable(); }
-    afterChange();
-  });
-  checkStash();
-  route();
 }
 
 /* ---- 記録フォーム ---- */
@@ -521,7 +463,7 @@ function renderPreview(text) {
 function isDirty() { return draft.markdown !== base.md || !sameConfig(draft.config, base.config); }
 function afterChange(keepText) {
   renderDash();
-  if (token) {
+  if ($('#md-text')) {
     if (!keepText && $('#md-text') && document.activeElement !== $('#md-text')) $('#md-text').value = draft.markdown;
     renderPreview();
     if (isDirty()) sSet('sessionStorage', DRAFT_KEY, JSON.stringify(draft)); else sDel('sessionStorage', DRAFT_KEY);
@@ -530,15 +472,15 @@ function afterChange(keepText) {
 }
 function setSaveStatus(kind, text, html) { var st = $('#save-st'); st.className = 'st' + (kind ? ' ' + kind : ''); st.innerHTML = esc(text) + (html || ''); }
 function updateSavebar() {
-  if (!token) { $('#savebar').hidden = true; return; }
   var dirty = isDirty();
   $('#savebar').hidden = !dirty && !saving && curView !== 'admin';
   if (!saving && !$('#save-st').dataset.keep) {
     if (mdBroken) setSaveStatus('err', 'Markdownにエラーがあるため保存できません。');
     else if (dirty) setSaveStatus('dirty', '保存していない変更があります。');
-    else setSaveStatus('', '変更はすべてGitHubに保存済みです。');
+    else if (base.source === 'offline') setSaveStatus('err', '保存先に接続できないため、今は保存できません。');
+    else setSaveStatus('', '変更はすべて保存済みです。');
   }
-  $('#save-btn').disabled = saving || !dirty || mdBroken;
+  $('#save-btn').disabled = saving || !dirty || mdBroken || base.source === 'offline';
   var box = $('#discard-box');
   if (!dirty || saving) { box.innerHTML = ''; discardAsk = false; }
   else box.innerHTML = discardAsk
@@ -564,65 +506,51 @@ function resetDraftToBase() {
   if ($('#md-text')) { $('#md-text').value = draft.markdown; showMdIssues(doc); editIdx = delIdx = -1; resetForm(); renderRecTable(); }
   afterChange();
 }
-function changeSummary(before, after) {
-  var a = parseMarkdown(before).records.length, b = parseMarkdown(after).records.length;
-  return b > a ? (b - a) + '件追加' : b < a ? (a - b) + '件削除' : '記録を修正';
-}
 function save() {
-  if (!token || saving) return;
+  if (saving || base.source === 'offline') return;
   keepStatus(false);
   var p = parseMarkdown(draft.markdown);
   if (p.errors.length) { mdBroken = true; showMdIssues(p); updateSavebar(); return; }
   var mdText = buildMarkdown(p);
   var cfgText = C.configText(draft.config);
-  var steps = Promise.resolve(), commits = [];
   saving = true; updateSavebar();
-  setSaveStatus('', 'GitHubに保存しています…');
+  setSaveStatus('', '保存しています…');
   sSet('sessionStorage', DRAFT_KEY, JSON.stringify(draft));
-  if (mdText !== base.md) {
-    steps = steps.then(function () {
-      if (!base.mdSha) throw Object.assign(new Error('GitHub上の最新を確認できていません。'), { code: 'nosha' });
-      return G.saveFile({ repo: REPO, path: MD_PATH, token: token, baseSha: base.mdSha, text: mdText, message: '成績記録を更新（' + changeSummary(base.md, mdText) + '）' })
-        .then(function (r) { base.md = mdText; base.mdSha = r.sha; if (r.url) commits.push(r.url); });
+  /* text/plain で送ると、CORSのプリフライトなしで Apps Script に届く */
+  fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ baseVersion: base.version, markdown: mdText, config: cfgText }) })
+    .then(function (r) { if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { code: 'http' }); return r.json(); },
+          function () { throw Object.assign(new Error('network'), { code: 'network' }); })
+    .then(function (d) {
+      if (!d || !d.ok) throw Object.assign(new Error((d && d.message) || '保存できませんでした。'), { code: (d && d.code) || 'http' });
+      var st = d.state;
+      if (st.markdown !== mdText) throw Object.assign(new Error('verify'), { code: 'verify' });
+      saving = false;
+      base.md = st.markdown; base.cfgText = st.config; base.config = C.normConfig(JSON.parse(st.config)); base.version = st.version; base.source = 'api'; base.at = nowJST();
+      draft.markdown = mdText; doc = parseMarkdown(mdText);
+      sDel('sessionStorage', DRAFT_KEY);
+      if ($('#md-text')) $('#md-text').value = mdText;
+      renderRecTable(); afterChange();
+      setSaveStatus('ok', '保存しました（' + base.at + '）。グラフにも反映済みです。'); keepStatus(true);
+    })
+    .catch(function (err) {
+      saving = false;
+      var code = err && err.code, msg;
+      if (code === 'conflict') {
+        msg = 'このページを開いた後に、別の画面で記録が保存されています。上書きはしていません。';
+        $('#conflict-msg').textContent = msg + '「最新を読み込む」を押すと最新版を表示し、今の変更は下書きとして残します。';
+        $('#conflict').hidden = false;
+      } else if (code === 'busy') msg = err.message;
+      else if (code === 'network') msg = '保存先に接続できませんでした。変更は残っているので、通信を確かめてもう一度押してください。';
+      else if (code === 'verify') msg = '保存後の確認で中身が一致しませんでした。「最新を読み込む」で状態を確かめてください。';
+      else msg = '保存できませんでした（' + (err && err.message ? err.message : '不明なエラー') + '）。変更は残っています。';
+      updateSavebar();
+      setSaveStatus('err', msg); keepStatus(true);
     });
-  }
-  if (cfgText !== base.cfgText) {
-    steps = steps.then(function () {
-      if (!base.cfgSha) throw Object.assign(new Error('GitHub上の最新を確認できていません。'), { code: 'nosha' });
-      return G.saveFile({ repo: REPO, path: CFG_PATH, token: token, baseSha: base.cfgSha, text: cfgText, message: '目標と参考基準を更新' })
-        .then(function (r) { base.cfgText = cfgText; base.config = C.normConfig(JSON.parse(cfgText)); base.cfgSha = r.sha; if (r.url) commits.push(r.url); });
-    });
-  }
-  steps.then(function () {
-    saving = false;
-    draft.markdown = mdText; doc = parseMarkdown(mdText);
-    base.at = nowJST(); base.source = 'api';
-    sDel('sessionStorage', DRAFT_KEY);
-    if ($('#md-text')) $('#md-text').value = mdText;
-    renderRecTable(); afterChange();
-    var link = commits.length ? ' <a href="' + esc(commits[commits.length - 1]) + '" target="_blank" rel="noopener">コミットを見る</a>' : '';
-    setSaveStatus('ok', '保存しました（' + base.at + '）。グラフにも反映済みです。', link); keepStatus(true);
-  }, function (err) {
-    saving = false;
-    var code = err && err.code, msg;
-    if (code === 'conflict' || code === 'nosha') {
-      msg = 'GitHub上の記録が、このページを開いた後に別の場所で更新されています。上書きはしていません。';
-      $('#conflict-msg').textContent = msg + '「最新を読み込む」を押すと最新版を表示し、今の変更は下書きとして残します。';
-      $('#conflict').hidden = false;
-    } else if (code === 'auth') msg = 'トークンが無効か期限切れです。ログアウトして、発行し直したトークンを入れてください。';
-    else if (code === 'forbidden') msg = 'このトークンには書き込み権限がありません（Contents: Read and write が必要です）。';
-    else if (code === 'rate') msg = 'GitHub APIの回数制限に達しました。少し待ってからもう一度押してください。';
-    else if (code === 'network') msg = 'GitHubに接続できませんでした。変更は残っているので、通信を確かめてもう一度押してください。';
-    else if (code === 'verify') msg = '保存後の確認で中身が一致しませんでした。「最新を読み込む」で状態を確かめてください。';
-    else msg = '保存できませんでした（' + (err && err.message ? err.message : '不明なエラー') + '）。変更は残っています。';
-    updateSavebar();
-    setSaveStatus('err', msg); keepStatus(true);
-  });
 }
 function reloadLatest() {
   sSet('sessionStorage', DRAFT_KEY, JSON.stringify(draft));
   $('#conflict').hidden = true;
-  loadAll(!!token).then(function (b) {
+  loadAll().then(function (b) {
     base = b; resetDraftToBase(); keepStatus(false); checkStash();
   });
 }
@@ -650,9 +578,7 @@ loadAll(false).then(function (b) {
   view = newView(draft.config);
   buildShell(); buildSettings(); buildAdmin();
   if (doc.errors.length) $('#src').textContent = 'Markdownの表に読めない行があります。管理ページで直してください。';
-  renderDash(); route();
-  var saved = sGet('localStorage', TOKEN_KEY);
-  if (saved) login(saved, true, true);
+  renderDash(); route(); checkStash();
 }).catch(function () {
   $('#app').innerHTML = '<p class="loading wrap">成績データを読み込めませんでした。時間をおいて再読み込みしてください。</p>';
 });

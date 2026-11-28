@@ -4,8 +4,8 @@
   "description": "応用情報技術者試験 科目Bの演習成績ダッシュボード（GitHub Pages）",
   "scripts": {
     "test": "node --test tests/core.test.js",
-    "check": "node --check core.js && node --check github.js && node --check app.js",
+    "check": "node --check core.js && node --check app.js",
     "serve": "python3 -m http.server 8000",
-    "e2e": "node tests/github-e2e.mjs"
+    "e2e": "node tests/api-e2e.mjs"
   }
 }
